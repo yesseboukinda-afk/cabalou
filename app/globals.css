@@ -3556,6 +3556,72 @@ dialog[open]::backdrop {
   box-shadow: 0 10px 24px rgba(6, 20, 21, 0.3);
 }
 
+.mkt-post-overdue {
+  border-color: rgba(239, 68, 68, 0.65) !important;
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.18);
+}
+
+.mkt-overdue-banner {
+  border: 1px solid rgba(248, 113, 113, 0.58) !important;
+  background: rgba(127, 29, 29, 0.22) !important;
+}
+
+.mkt-overdue-label {
+  color: #fecaca;
+  background: rgba(220, 38, 38, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  border-radius: 999px;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.mkt-card-form-error {
+  margin: 0;
+  width: 100%;
+  background: rgba(127, 29, 29, 0.24);
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: #fecaca;
+}
+
+.meta-publish-confirm {
+  max-width: 620px;
+  width: calc(100% - 32px);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+}
+
+.meta-publish-preview-card {
+  display: grid;
+  gap: 12px;
+  background: #fff;
+  color: #172321;
+  border-radius: 12px;
+  overflow: hidden;
+  padding: 12px;
+  white-space: pre-wrap;
+}
+
+.meta-publish-preview-card img {
+  width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+  background: #eef2f0;
+  border-radius: 8px;
+}
+
+.mkt-day-overdue {
+  border-color: rgba(248, 113, 113, 0.75) !important;
+  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.2);
+}
+
+.mkt-calendar-overdue {
+  background: #fee2e2 !important;
+  color: #991b1b !important;
+  border: 1px solid #ef4444 !important;
+}
+
 .mkt-card-header {
   display: flex;
   justify-content: space-between;
@@ -4400,6 +4466,8 @@ img, video, canvas, svg {
 }
 
 @media (max-width: 820px) {
+  .mkt-hero-btn .new-content-label { display: none; }
+  .mkt-hero-btn .new-content-icon { display: inline-flex; align-items: center; justify-content: center; }
   .topbar {
     min-width: 0;
   }

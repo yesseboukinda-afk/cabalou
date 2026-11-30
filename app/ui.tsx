@@ -162,6 +162,14 @@ function dateLabel(value: unknown) {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleDateString("fr-FR");
 }
 
+function isOverdueScheduledPost(post: Row) {
+  if (!post.scheduled_date) return false;
+  if (["published_manual", "approved"].includes(String(post.status)) && String(post.status) === "published_manual") return false;
+  const today = new Date();
+  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  return String(post.scheduled_date) < todayKey && String(post.status) !== "published_manual";
+}
+
 function scheduledCountdown(value: string, now: number) {
   const scheduledAt = new Date(value).getTime();
   if (!Number.isFinite(scheduledAt)) return "Horaire invalide";
@@ -1618,6 +1626,7 @@ function Dashboard({ data, setView }: { data: Record<string, unknown>; setView: 
   const seo = (summary.seo ?? {}) as Row;
   const pendingFromPosts = posts.filter((post) => post.status === "pending").length;
   const pendingApprovals = Math.max(Number(summary.pending_approvals ?? 0), pendingFromPosts);
+  const overduePostCount = posts.filter((post) => isOverdueScheduledPost(post)).length;
   const totalPosts = Number(counts.draft ?? 0) + pendingApprovals + Number(counts.approved ?? 0) + Number(counts.published_manual ?? 0);
 
   return <>
@@ -1663,6 +1672,19 @@ function Dashboard({ data, setView }: { data: Record<string, unknown>; setView: 
         </div>
         <button className="button button-primary small" onClick={() => setView("content")}>
           Valider les contenus →
+        </button>
+      </div>
+    )}
+    {overduePostCount > 0 && (
+      <div className="mkt-action-banner mkt-overdue-banner" role="status">
+        <div className="mkt-action-left">
+          <div>
+            <strong>Contenu(s) en retard</strong>
+            <p>{overduePostCount} publication(s) Facebook ont une date de diffusion dépassée.</p>
+          </div>
+        </div>
+        <button className="button button-outline small" onClick={() => setView("content")}>
+          Voir les contenus →
         </button>
       </div>
     )}
@@ -1834,9 +1856,10 @@ function Empty({ children }: { children: ReactNode }) {
 function PostRow({ post }: { post: Row }) {
   const channel = String(post.channel ?? "facebook").toLowerCase();
   const isFacebook = channel === "facebook";
+  const overdue = isOverdueScheduledPost(post);
   const channelLabel = isFacebook ? "Facebook" : "Canal indisponible";
   return (
-    <div className="upcoming-item mkt-upcoming-item">
+    <div className={`upcoming-item mkt-upcoming-item${overdue ? " mkt-post-overdue" : ""}`}>
       <span className={`channel-pill-chip ${isFacebook ? "facebook" : ""}`}>
         {isFacebook && <IconFacebook size={12} />}
         <span>{channelLabel}</span>
@@ -1894,6 +1917,8 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
   const [photoAspect, setPhotoAspect] = useState("original");
   const [pendingPhoto, setPendingPhoto] = useState<{ postId: number; file: File; url: string } | null>(null);
   const [pendingCreatePhoto, setPendingCreatePhoto] = useState<{ file: File; url: string } | null>(null);
+  const [publishPreview, setPublishPreview] = useState<Row | null>(null);
+  const [submissionErrorId, setSubmissionErrorId] = useState<number | null>(null);
   const [photoError, setPhotoError] = useState("");
   const [filter, setFilter] = useState("all");
 
@@ -2018,6 +2043,7 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
       action={canEdit ? (
         <button className="button button-primary mkt-hero-btn" onClick={startCreate}>
           <span className="new-content-label">+ Nouveau contenu</span>
+          <span className="new-content-icon" aria-hidden="true">+</span>
           <span className="new-content-icon" aria-hidden="true">+</span>
         </button>
       ) : undefined}
@@ -2149,8 +2175,9 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
           {filteredPosts.map((post) => {
             const channel = String(post.channel ?? "facebook").toLowerCase();
             const isFacebook = channel === "facebook";
+            const overdue = isOverdueScheduledPost(post);
             return (
-              <article className="content-card mkt-post-card" key={String(post.id)}>
+              <article className={`content-card mkt-post-card${overdue ? " mkt-post-overdue" : ""}`} key={String(post.id)}>
                 <div className="mkt-card-header">
                   <div className="mkt-card-header-left">
                     <span className={`channel-pill-chip ${isFacebook ? "facebook" : ""}`}>
@@ -2180,13 +2207,23 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
 
                   <div className="mkt-card-meta">
                     <span>{post.scheduled_date ? `Prévu le ${dateLabel(post.scheduled_date)}${post.scheduled_time ? ` à ${display(post.scheduled_time)}` : ""}` : "Date non définie"}</span>
+                    {overdue && <strong className="mkt-overdue-label">En retard</strong>}
                   </div>
                 </div>
 
                 <div className="content-actions mkt-card-actions">
                   {canEdit && ["draft", "rejected"].includes(String(post.status)) && <>
                     <button className="button button-outline small" onClick={() => startEdit(post)}>Modifier</button>
-                    <button className="button button-primary small" disabled={busy} onClick={() => void mutate(() => request(`/api/posts/${post.id}/submit`, "POST", {}), "Contenu soumis à validation.")}>Soumettre à validation</button>
+                    <button className="button button-primary small" disabled={busy} onClick={() => {
+                      if (!post.has_image) {
+                        setSubmissionErrorId(Number(post.id));
+                        setPhotoError("Ajoutez une photo avant de soumettre le contenu.");
+                        return;
+                      }
+                      setSubmissionErrorId(null);
+                      setPhotoError("");
+                      void mutate(() => request(`/api/posts/${post.id}/submit`, "POST", {}), "Contenu soumis à validation.");
+                    }}>Soumettre à validation</button>
                   </>}
                   {canReview && post.status === "pending" && <>
                     <button
@@ -2205,7 +2242,7 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
                     </button>
                   </>}
                   {canEdit && post.status === "approved" && <>
-                    <button className="button button-primary small mkt-btn-publish" disabled={busy} onClick={() => void mutate(() => request(`/api/posts/${post.id}/publish-meta`, "POST", {}), "Contenu publié sur Facebook.")}>
+                    <button className="button button-primary small mkt-btn-publish" disabled={busy} onClick={() => setPublishPreview(post)}>
                       Publier sur Facebook
                     </button>
                     <button className="button button-outline small" disabled={busy} onClick={() => {
@@ -2215,6 +2252,10 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
                     <button className="button button-outline small" onClick={() => { const url = window.prompt("URL HTTPS de la publication en ligne"); if (url) void mutate(() => request(`/api/posts/${post.id}/published-manual`, "POST", { published_url: url }), "Publication manuelle consignée."); }}>
                       Marquer comme publié
                     </button>
+                    <button className="button button-outline small" disabled={busy} onClick={() => void mutate(() => request(`/api/posts/${post.id}/draft`, "POST", {}), "Contenu remis en brouillon.")}>Remettre en brouillon</button>
+                    <button className="button button-outline small" disabled={busy} onClick={() => {
+                      if (window.confirm("Supprimer définitivement ce contenu approuvé ?")) void mutate(() => request(`/api/posts/${post.id}`, "DELETE"), "Contenu approuvé supprimé.");
+                    }}>Supprimer</button>
                   </>}
                   {canEdit && post.status === "pending" && (
                     <button className="button button-outline small" disabled={busy} onClick={() => void mutate(() => request(`/api/posts/${post.id}/draft`, "POST", {}), "Contenu remis en brouillon.")}>Remettre en brouillon</button>
@@ -2241,6 +2282,9 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
                   {canEdit && Boolean(post.has_image) && post.status !== "published_manual" && (
                     <button className="button button-outline small" disabled={busy} onClick={() => void mutate(() => request(`/api/posts/${post.id}/image`, "DELETE"), "Photo supprimée.")}>Supprimer photo</button>
                   )}
+                  {submissionErrorId === Number(post.id) && photoError && (
+                    <p className="form-error mkt-card-form-error" role="alert">{photoError}</p>
+                  )}
                 </div>
               </article>
             );
@@ -2249,7 +2293,33 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
       )}
     </section>
 
-    {photoError && <p className="form-error" role="alert">{photoError}</p>}
+    {publishPreview && (
+      <div className="photo-preview-overlay" role="dialog" aria-modal="true" aria-label="Confirmer la publication sur Facebook">
+        <section className="panel photo-preview meta-publish-confirm">
+          <div className="panel-heading">
+            <div>
+              <h2>Confirmer la publication Facebook</h2>
+              <p className="muted">Vérifiez exactement le texte et la photo qui seront diffusés.</p>
+            </div>
+            <button className="text-button" onClick={() => setPublishPreview(null)}>Annuler ×</button>
+          </div>
+          <div className="meta-publish-preview-card">
+            {Boolean(publishPreview.has_image) && (
+              <img src={`/api/posts/${String(publishPreview.id)}/image`} alt="Photo telle qu'elle sera publiée" />
+            )}
+            <p>{display(publishPreview.body)}</p>
+          </div>
+          <div className="form-actions">
+            <button className="button button-primary" disabled={busy} onClick={() => void mutate(
+              () => request(`/api/posts/${publishPreview.id}/publish-meta`, "POST", {}),
+              "Contenu publié sur Facebook.",
+            ).then((saved) => { if (saved) setPublishPreview(null); })}>Confirmer et publier</button>
+            <button className="button button-outline" onClick={() => setPublishPreview(null)}>Annuler</button>
+          </div>
+        </section>
+      </div>
+    )}
+    {photoError && submissionErrorId === null && <p className="form-error" role="alert">{photoError}</p>}
     {pendingPhoto && (
       <div className="photo-preview-overlay" role="dialog" aria-modal="true" aria-label="Aperçu de la photo">
         <section className="panel photo-preview">
@@ -2326,10 +2396,11 @@ function CalendarView({ data, setView }: { data: Record<string, unknown>; setVie
         {visibleDates.map((date) => {
           const dayPosts = allPosts.filter((post) => String(post.scheduled_date ?? "") === date);
           const imagePost = dayPosts.find((post) => Boolean(post.has_image));
+          const overdue = dayPosts.some((post) => isOverdueScheduledPost(post));
           const dayNumber = Number(date.slice(-2));
           return (
             <article
-              className={`editorial-calendar-day${imagePost ? " has-image" : ""}`}
+              className={`editorial-calendar-day${imagePost ? " has-image" : ""}${overdue ? " mkt-day-overdue" : ""}`}
               key={date}
               style={imagePost ? {
                 backgroundImage: `linear-gradient(rgba(7, 24, 24, .72), rgba(7, 24, 24, .72)), url("/api/posts/${encodeURIComponent(String(imagePost.id))}/image")`,
@@ -2337,7 +2408,7 @@ function CalendarView({ data, setView }: { data: Record<string, unknown>; setVie
             >
               <strong>{dayNumber}</strong>
               {dayPosts.map((post) => (
-                <button type="button" key={String(post.id)} className={`editorial-calendar-post status-${String(post.status ?? "draft")}`} onClick={() => setView("content")}>
+                <button type="button" key={String(post.id)} className={`editorial-calendar-post status-${String(post.status ?? "draft")}${isOverdueScheduledPost(post) ? " mkt-calendar-overdue" : ""}`} onClick={() => setView("content")}>
                   {post.scheduled_time ? `${String(post.scheduled_time)} · ` : ""}{display(post.title)}
                 </button>
               ))}
@@ -2509,6 +2580,7 @@ function SeoView({ data, request, mutate, busy, canEdit, canSync }: { data: Reco
   const [clicks, setClicks] = useState("0");
   const [impressions, setImpressions] = useState("0");
   const [position, setPosition] = useState("1");
+  const [autoSyncAttempted, setAutoSyncAttempted] = useState(false);
   useEffect(() => {
     if (data.start_date === startDate && data.end_date === endDate) setReport(data);
   }, [data, startDate, endDate]);
@@ -2518,6 +2590,15 @@ function SeoView({ data, request, mutate, busy, canEdit, canSync }: { data: Reco
   const summary = (report.summary ?? {}) as Row;
   const latestSync = report.latest_sync && typeof report.latest_sync === "object" ? report.latest_sync as Row : null;
   const configured = report.configured === true;
+
+  useEffect(() => {
+    if (!canSync || !configured || busy || autoSyncAttempted) return;
+    const syncedAt = typeof latestSync?.synced_at === "string" ? Date.parse(latestSync.synced_at) : 0;
+    const overdue = !syncedAt || Date.now() - syncedAt >= 7 * 24 * 60 * 60 * 1000;
+    if (!overdue) return;
+    setAutoSyncAttempted(true);
+    void synchronize();
+  }, [canSync, configured, busy, autoSyncAttempted, latestSync?.synced_at]);
 
   async function loadReport() {
     setLoadingReport(true);
@@ -2648,11 +2729,15 @@ function ReportsView({ data, request, mutate, busy, canEdit, onMonthChange }: { 
   const [definitions, setDefinitions] = useState<Row[]>([]);
   const [values, setValues] = useState<Record<string, string>>({});
   const [source, setSource] = useState(String(initial?.source_note ?? ""));
+  const [automaticMetrics, setAutomaticMetrics] = useState<string[]>(
+    Array.isArray(initial?.automatic_metrics) ? initial.automatic_metrics as string[] : [],
+  );
   useEffect(() => {
     if (!initial) return;
     setMonth(String(initial.period));
     setSource(String(initial.source_note ?? ""));
     setValues(Object.fromEntries(Object.entries((initial.metrics ?? {}) as Record<string, unknown>).map(([key, value]) => [key, String(value)])));
+    setAutomaticMetrics(Array.isArray(initial.automatic_metrics) ? initial.automatic_metrics as string[] : []);
   }, [initial]);
   useEffect(() => {
     let active = true;
@@ -2662,6 +2747,7 @@ function ReportsView({ data, request, mutate, busy, canEdit, onMonthChange }: { 
       const report = result.report as Row;
       setValues(Object.fromEntries(Object.entries((report.metrics ?? {}) as Record<string, unknown>).map(([key, value]) => [key, String(value)])));
       setSource(String(report.source_note ?? ""));
+      setAutomaticMetrics(Array.isArray(report.automatic_metrics) ? report.automatic_metrics as string[] : []);
     }).catch(() => undefined);
     return () => { active = false; };
   }, [month, request]);
@@ -2673,7 +2759,10 @@ function ReportsView({ data, request, mutate, busy, canEdit, onMonthChange }: { 
   return <>
     <PageHeading eyebrow="SUIVI GLOBAL" title="Rapports & ROI" description="Bilan mensuel de l'activité marketing et des réservations." />
     <section className="panel mkt-panel"><div className="panel-heading"><div><h2>Rapport de performance</h2></div><label className="inline-label">Mois d'analyse<input type="month" value={month} onChange={(event) => { setMonth(event.target.value); onMonthChange(event.target.value); }} /></label></div>
-      {canEdit ? <form onSubmit={(event) => void save(event)}><div className="report-grid mkt-report-grid">{definitions.map((group) => <section key={String(group.id)} className="report-group mkt-report-group"><h3>{display(group.label)}</h3>{Array.isArray(group.metrics) && (group.metrics as Row[]).map((metric) => <label key={String(metric.key)}>{display(metric.label)}<input type="number" min="0" step={metric.kind === "count" ? "1" : "0.1"} value={values[String(metric.key)] ?? ""} onChange={(event) => setValues({ ...values, [String(metric.key)]: event.target.value })} /></label>)}</section>)}</div>
+      {canEdit ? <form onSubmit={(event) => void save(event)}><div className="report-grid mkt-report-grid">{definitions.map((group) => <section key={String(group.id)} className="report-group mkt-report-group"><h3>{display(group.label)}</h3>{Array.isArray(group.metrics) && (group.metrics as Row[]).map((metric) => {
+        const automatic = automaticMetrics.includes(String(metric.key));
+        return <label key={String(metric.key)}>{display(metric.label)}{automatic && <small className="muted">Donnée connectée automatique</small>}<input type="number" min="0" step={metric.kind === "count" ? "1" : "0.1"} readOnly={automatic} value={values[String(metric.key)] ?? ""} onChange={(event) => setValues({ ...values, [String(metric.key)]: event.target.value })} /></label>;
+      })}</section>)}</div>
         <label className="report-source">Source vérifiable des chiffres<input value={source} maxLength={250} onChange={(event) => setSource(event.target.value)} placeholder="Ex. Statistiques Meta Business Suite & Search Console" /></label>
         <button className="button button-primary" disabled={busy}>Enregistrer le rapport</button>
       </form> : <Empty>Vous n’avez pas accès à la modification des rapports.</Empty>}
@@ -2739,13 +2828,10 @@ function IntegrationsView({ data, request, mutate, busy, isAdmin }: { data: Reco
           <span className={`integration-state ${connectionClass}`} role="status">{connectionLabel}</span>
         </div>
         {isAdmin && <div className="integration-detail">
-          <strong>Variables d’environnement attendues</strong>
-          <div className="integration-env">
-            {((integration.required_environment ?? []) as string[]).map((name) => <code className={missing.includes(name) ? "env-missing" : ""} key={name}>{name}</code>)}
-            {!((integration.required_environment ?? []) as string[]).length && <span>Aucune — traitement autonome</span>}
-          </div>
+          <strong>Configuration du serveur</strong>
+          <span className="muted">{missing.length > 0 ? `${missing.length} élément(s) à configurer par l’équipe technique.` : "Configuration sécurisée et prête."}</span>
         </div>}
-        {isAdmin && !manual && missing.length > 0 && <p className="form-error">Variables manquantes sur le serveur : {missing.join(", ")}</p>}
+        {isAdmin && !manual && missing.length > 0 && <p className="form-error">Une configuration technique reste à compléter.</p>}
         {!isAdmin && !manual && notConfigured && <p className="muted">À configurer par un administrateur.</p>}
         {Boolean(last) && <p className={`integration-check-result${succeeded ? " is-success" : " is-error"}`}>
           <strong>{succeeded ? "Dernier test : Succès" : "Dernier test : Erreur"}</strong>

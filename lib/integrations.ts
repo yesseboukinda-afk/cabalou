@@ -841,7 +841,32 @@ export async function listMetaPageComments(after?: string, refreshOnly = false) 
         ? object(post.attachments).data as unknown[]
         : []).map(object)[0] ?? {};
       const mediaType = string(attachment.media_type) || string(attachment.type);
-      const videoId = /video/i.test(mediaType) ? string(object(attachment.target).id) : "";
+      let videoId = /video/i.test(mediaType) ? string(object(attachment.target).id) : "";
+      if (/video/i.test(mediaType) && !videoId) {
+        try {
+          const detailUrl = `https://graph.facebook.com/${META_VERSION}/${encodeURIComponent(id)}?${new URLSearchParams({
+            fields: "attachments{media_type,type,target{id},subattachments{data{media_type,type,target{id}}}}",
+          })}`;
+          const detail = await requestJson(detailUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+          }, "Meta", "page-read");
+          const detailAttachments = (Array.isArray(object(detail.attachments).data)
+            ? object(detail.attachments).data as unknown[]
+            : []).map(object);
+          const candidates = detailAttachments.flatMap((item) => [
+            item,
+            ...(Array.isArray(object(item.subattachments).data)
+              ? object(item.subattachments).data as unknown[]
+              : []).map(object),
+          ]);
+          videoId = candidates
+            .filter((item) => /video/i.test(string(item.media_type) || string(item.type)))
+            .map((item) => string(object(item.target).id))
+            .find(Boolean) ?? "";
+        } catch {
+          videoId = "";
+        }
+      }
       const photoAssets = metaPostPhotoAssets(post);
       return {
         id,
@@ -1313,7 +1338,7 @@ export async function generateContent(data: Record<string, unknown>) {
     );
     if (facts.length > 20) throw new HttpError(400, "Les faits fournis sont invalides.");
   }
-  const instructions = "Tu es l’assistant de rédaction marketing de Cabalou. Rédige uniquement un brouillon en français pour le canal indiqué. Utilise seulement les faits explicitement fournis, y compris les lieux, quartiers et équipements mentionnés dans le brief ou les faits vérifiés. N’invente jamais prix, disponibilité, remise, équipement, adresse précise, capacité ou caractéristique. Si des informations doivent être vérifiées, ne les place pas dans la légende : termine la légende sans note interne, puis ajoute une liste séparée commençant exactement par «À vérifier:» suivie des éléments à confirmer. Ajoute 3 à 5 hashtags pertinents à la fin de la légende, en cohérence avec le Gabon et Cabalou. Ne prétends pas avoir vérifié les faits. N’inclus aucune donnée personnelle. Pas de garantie de réservation ni de promesse de résultat. La sortie sera revue par une personne.";
+  const instructions = "Tu es l’assistant de rédaction marketing de Cabalou. Rédige uniquement un brouillon en français pour le canal indiqué. Cabalou vend principalement la réservation d’hébergements vérifiés au Gabon; mets cet usage au centre des idées et ne propose pas d’activités sans lien avec la réservation. Utilise seulement les faits explicitement fournis dans le brief ou les faits vérifiés. Reprends exactement les offres commerciales, remises, modalités de paiement et appels à l’action présents dans le brief; ne les invente pas, ne les résume pas mal. Corrige automatiquement « le diaspora » en « la diaspora ». N’invente jamais prix, disponibilité, remise, équipement, adresse précise, capacité ou caractéristique. Si des informations doivent être vérifiées, termine la légende puis ajoute une liste séparée commençant exactement par «À vérifier:» suivie des éléments à confirmer. Ajoute 3 à 5 hashtags pertinents à la fin de la légende, en cohérence avec le Gabon, Cabalou et la réservation d’hébergements vérifiés. Ne prétends pas avoir vérifié les faits. N’inclus aucune donnée personnelle. Pas de garantie de réservation ni de promesse de résultat. La sortie sera revue par une personne.";
   const input = [
     `Canal : ${channel}`, `Objectif : ${objective}`, `Ton : ${tone}`,
     `Public visé : ${audience || "Non précisé."}`,
@@ -1340,10 +1365,15 @@ export async function generateContent(data: Record<string, unknown>) {
       const lines = output.trim().split(/\r?\n/u);
       const noteIndex = lines.findIndex((line) => /^À\s*vérifier\s*:/iu.test(line.trim()));
       const body = (noteIndex >= 0 ? lines.slice(0, noteIndex) : lines).join("\n").trim();
-      const notes = noteIndex >= 0
+      let notes = noteIndex >= 0
         ? lines.slice(noteIndex).join("\n").replace(/^À\s*vérifier\s*:\s*/iu, "").trim()
         : "";
-      return { body, notes, model: provider.model, listingId };
+      const normalizedBody = body
+        .replace(/\ble\s+diaspora\b/giu, "la diaspora")
+        .replace(/\b10\s*pour\s*cent\b/giu, "10 %")
+        .trim();
+      if (/^\s*$/.test(notes)) notes = "Offre, disponibilité et modalités pratiques à confirmer.";
+      return { body: normalizedBody, notes, model: provider.model, listingId };
     } catch (error) {
       if (!(error instanceof HttpError) || index === providers.length - 1) throw error;
     }

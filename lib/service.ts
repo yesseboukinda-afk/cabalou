@@ -37,6 +37,7 @@ export const KPI_METRICS = Object.fromEntries(
   KPI_DEFINITIONS.flatMap((objective) => objective.metrics.map((metric) => [metric.key, metric])),
 ) as Record<string, { key: string; label: string; kind: string }>;
 
+
 type JsonObject = Record<string, unknown>;
 
 export type SeoSearchConsoleMetric = {
@@ -287,8 +288,8 @@ export async function deletePost(actorId: number, id: number) {
         "SELECT status FROM posts WHERE id=? AND is_demo=0",
       ).get(id) as { status: string } | undefined;
       if (!row) throw new HttpError(404, "Contenu introuvable.");
-      if (!["draft", "rejected", "pending"].includes(row.status)) {
-        throw new HttpError(400, "Seuls les brouillons, les contenus rejetés ou soumis à validation peuvent être supprimés.");
+      if (!["draft", "rejected", "pending", "approved"].includes(row.status)) {
+        throw new HttpError(400, "Seuls les brouillons, les contenus soumis, approuvés ou rejetés peuvent être supprimés.");
       }
       await db.prepare("DELETE FROM posts WHERE id=? AND is_demo=0").run(id);
       await addAudit(db, actorId, "post.deleted", "post", id);
@@ -443,7 +444,8 @@ export async function dashboard() {
        CASE WHEN SUM(impressions)>0 THEN CAST(SUM(clicks)*1.0/SUM(impressions) AS REAL) ELSE NULL END AS ctr,
        CASE WHEN SUM(impressions)>0 THEN SUM(average_position*impressions)/SUM(impressions) ELSE NULL END AS average_position,
        MAX(metric_date) AS latest_date
-       FROM seo_search_console_metrics`,
+       FROM seo_search_console_metrics
+       WHERE query_text='' AND page_url='' AND country='' AND device=''`,
     ).get() as { clicks: number | null; impressions: number | null; ctr: number | null; average_position: number | null; latest_date: string | null } | undefined;
     return {
       posts: counts,
@@ -487,7 +489,7 @@ export async function seoMetrics(startDate: string, endDate: string) {
 }
 
 export async function replaceSearchConsoleMetrics(
-  actorId: number,
+  actorId: number | null,
   startDate: string,
   endDate: string,
   metrics: SeoSearchConsoleMetric[],
@@ -599,11 +601,61 @@ export async function monthlyReport(period: unknown) {
       `SELECT COUNT(*) AS count FROM posts
        WHERE status='published_manual' AND published_at BETWEEN ? AND ?`,
     ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
-    const automaticMetrics: Record<string, number> = {};
-    if (seo.clicks > 0) automaticMetrics.google_organic_visits = seo.clicks;
-    if (typeof seo.average_position === "number") automaticMetrics.google_average_position = seo.average_position;
+    const groupRequests = await db.prepare(
+      `SELECT COUNT(*) AS count FROM group_requests
+       WHERE created_at BETWEEN ? AND ?`,
+    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    const groupResponses = await db.prepare(
+      `SELECT COUNT(*) AS count FROM group_requests
+       WHERE status='replied' AND updated_at BETWEEN ? AND ?`,
+    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    const b2bSent = await db.prepare(
+      `SELECT COUNT(*) AS count FROM b2b_prospects
+       WHERE status IN ('sent','replied','qualified','closed') AND updated_at BETWEEN ? AND ?`,
+    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    const b2bResponses = await db.prepare(
+      `SELECT COUNT(*) AS count FROM b2b_prospects
+       WHERE status IN ('replied','qualified','closed') AND updated_at BETWEEN ? AND ?`,
+    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    const b2bQualified = await db.prepare(
+      `SELECT COUNT(*) AS count FROM b2b_prospects
+       WHERE status IN ('qualified','closed') AND updated_at BETWEEN ? AND ?`,
+    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    const reactivationEvents = await db.prepare(
+      `SELECT event_type, COUNT(*) AS count FROM reactivation_events
+       WHERE created_at BETWEEN ? AND ? GROUP BY event_type`,
+    ).all(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { event_type: string; count: number }[];
+    const retargetingEvents = await db.prepare(
+      `SELECT event_type, COUNT(*) AS count FROM retargeting_events
+       WHERE created_at BETWEEN ? AND ? GROUP BY event_type`,
+    ).all(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { event_type: string; count: number }[];
+    const automaticMetrics: Record<string, number> = {
+      google_organic_visits: seo.clicks,
+      ...(typeof seo.average_position === "number" ? { google_average_position: seo.average_position } : {}),
+      groups_requests: groupRequests.count,
+      groups_responses: groupResponses.count,
+      b2b_emails_sent: b2bSent.count,
+      b2b_responses: b2bResponses.count,
+      b2b_qualified_leads: b2bQualified.count,
+      reactivation_clients_contacted: 0,
+      reactivation_responses: 0,
+      reactivation_repeat_bookings: 0,
+      retargeting_prospects_reached: 0,
+      retargeting_bookings: 0,
+    };
     if (publications.count > 0) automaticMetrics.social_publications = publications.count;
+    for (const row of reactivationEvents) {
+      if (row.event_type === "contacted") automaticMetrics.reactivation_clients_contacted = row.count;
+      if (row.event_type === "responded") automaticMetrics.reactivation_responses = row.count;
+      if (row.event_type === "repeat_booking") automaticMetrics.reactivation_repeat_bookings = row.count;
+    }
+    for (const row of retargetingEvents) {
+      if (row.event_type === "reached") automaticMetrics.retargeting_prospects_reached = row.count;
+      if (row.event_type === "booked") automaticMetrics.retargeting_bookings = row.count;
+    }
     if (process.env.META_PAGE_ID && process.env.META_PAGE_ACCESS_TOKEN) {
+      automaticMetrics.social_views = 0;
+      automaticMetrics.social_followers = 0;
       try {
         const endDate = new Date(`${period}-01T00:00:00Z`);
         endDate.setUTCMonth(endDate.getUTCMonth() + 1);
@@ -641,12 +693,13 @@ export async function monthlyReport(period: unknown) {
         // Les statistiques Meta indisponibles restent optionnelles dans le rapport.
       }
     }
-    const metrics = { ...automaticMetrics, ...manualMetrics };
+    const metrics = { ...manualMetrics, ...automaticMetrics };
     const sourceParts = ["Meta / Search Console"];
     if (latest?.source_note) sourceParts.push(latest.source_note);
     return {
       period,
       metrics,
+      automatic_metrics: Object.keys(automaticMetrics),
       source_note: sourceParts.join(" · "),
       updated_at: latest?.updated_at ?? null,
     };
@@ -677,7 +730,12 @@ export async function saveMonthlyReport(actorId: number, data: JsonObject) {
   if (Object.values(normalized).some((value) => value !== null) && !cleanedSource) throw new HttpError(400, "Indiquez la source des données saisies.");
   const db = connectDatabase();
   try {
+    const current = await monthlyReport(period);
+    const automaticKeys = new Set(
+      Array.isArray(current.automatic_metrics) ? current.automatic_metrics as string[] : [],
+    );
     for (const [key, value] of Object.entries(normalized)) {
+      if (automaticKeys.has(key)) continue;
       if (value === null) await db.prepare("DELETE FROM monthly_kpis WHERE period=? AND metric_key=?").run(period, key);
       else await db.prepare(`INSERT INTO monthly_kpis (period, metric_key, value, source_note, updated_by, updated_at)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(period, metric_key) DO UPDATE SET

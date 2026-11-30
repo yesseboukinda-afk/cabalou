@@ -174,7 +174,7 @@ export async function GET(request: NextRequest) {
 
     await initializeDatabase();
     const { user } = await requireSession(request);
-    if (path === "/api/dashboard") return json(await dashboard());
+    if (path === "/api/dashboard") return json({ dashboard: await dashboard() });
     if (parts[1] === "meta" && parts[2] === "posts" && parts[4] === "attachments" && parts.length === 5) {
       role(user, ["admin", "marketing_manager"]);
       return json(await listMetaPostPhotoAttachments(parts[3]));

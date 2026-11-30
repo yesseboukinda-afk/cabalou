@@ -1619,6 +1619,22 @@ describe("migration Next Cabalou", () => {
     assert.equal(await service.getPost(pending.id), null);
   });
 
+  it("permet de remettre en brouillon ou supprimer un contenu approuvé", async () => {
+    const approved = await service.savePost(adminId, null, {
+      title: "Contenu approuvé modifiable", channel: "facebook", body: "Texte approuvé",
+      destination_url: "https://cabalou.net/", scheduled_date: "2026-12-04", scheduled_time: "12:30",
+    }) as { id: number };
+    await service.savePostImage(adminId, approved.id, Buffer.from([0xff, 0xd8, 0xff, 0x00, 0xff, 0xd9]), "image/jpeg");
+    await service.submitPost(adminId, approved.id);
+    await service.reviewPost(adminId, "admin", approved.id, true);
+
+    assert.equal((await service.returnPostToDraft(adminId, approved.id) as { status: string }).status, "draft");
+    await service.submitPost(adminId, approved.id);
+    await service.reviewPost(adminId, "admin", approved.id, true);
+    assert.deepEqual(await service.deletePost(adminId, approved.id), { id: approved.id });
+    assert.equal(await service.getPost(approved.id), null);
+  });
+
   it("bloque les parcours de réactivation sans base valide et après opposition", async () => {
     const contact = await workflows.createReactivation(adminId, {
       external_ref: "client-ref-001", last_booking_date: "2025-01-10", contact_basis: "pending",
