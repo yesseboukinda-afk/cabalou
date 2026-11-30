@@ -5,6 +5,14 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { NextRequest } from "next/server";
 import { classifyCommentSentiment } from "../lib/comment-sentiment";
+import { formatDecimal, formatPercent } from "../lib/format";
+
+describe("formatage des indicateurs français", () => {
+  it("affiche les pourcentages et positions à une décimale avec une virgule", () => {
+    assert.equal(formatPercent(0.027), "2,7 %");
+    assert.equal(formatDecimal(8.95025287028308), "9,0");
+  });
+});
 
 let directory = "";
 let databasePath = "";
@@ -54,6 +62,34 @@ describe("analyse locale du sentiment des commentaires", () => {
 });
 
 describe("génération de contenu IA", () => {
+  it("retire le formatage Markdown du texte destiné à Facebook", async () => {
+    const originalProvider = process.env.AI_PROVIDER;
+    const originalApiKey = process.env.GROQ_API_KEY;
+    const originalFetchForTest = globalThis.fetch;
+    process.env.AI_PROVIDER = "groq";
+    process.env.GROQ_API_KEY = "test-groq-key";
+    globalThis.fetch = (async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+      assert.match(request.messages[0].content, /texte brut.*sans Markdown.*URL en clair/u);
+      return Response.json({ choices: [{ message: { content: "**Séjour accueillant** à [cabalou.net](https://cabalou.net)\n\n#Gabon *#Cabalou*" } }] });
+    }) as typeof fetch;
+    try {
+      const { generateContent } = await import("../lib/integrations");
+      const generated = await generateContent({
+        channel: "facebook", objective: "Présenter un logement", tone: "Chaleureux",
+        audience: "", brief: "", facts: [],
+      });
+      assert.equal(generated.body, "Séjour accueillant à https://cabalou.net\n\n#Gabon #Cabalou");
+      assert.doesNotMatch(generated.body, /[*_[\]]/u);
+    } finally {
+      globalThis.fetch = originalFetchForTest;
+      if (originalProvider === undefined) delete process.env.AI_PROVIDER;
+      else process.env.AI_PROVIDER = originalProvider;
+      if (originalApiKey === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = originalApiKey;
+    }
+  });
+
   it("utilise le fournisseur Groq sélectionné pour créer un brouillon", async () => {
     const originalProvider = process.env.AI_PROVIDER;
     const originalGroqKey = process.env.GROQ_API_KEY;
@@ -250,6 +286,7 @@ describe("assistant de navigation Cabalou", () => {
       assert.match(messages[0].content, /Date du jour au Gabon \(Africa\/Libreville\) : \d{4}-\d{2}-\d{2}/u);
       assert.match(messages[0].content, /Écran actuellement ouvert : Vue d’ensemble/u);
       assert.match(messages[0].content, /Cabalou Marketing OS sert à gérer les brouillons/u);
+      assert.match(messages[0].content, /bassin du Congo, et non en Amazonie/u);
       assert.match(messages[0].content, /Résumé SEO disponible/u);
       assert.match(messages[0].content, /Tu ne peux utiliser que les informations de contexte ci-dessus/u);
       assert.equal(requestBody?.max_tokens, 1000);
@@ -1046,6 +1083,32 @@ describe("publication de médias Meta", () => {
     }
   });
 
+  it("affiche une erreur de publication vidéo pertinente quand Meta refuse l’action", async () => {
+    const originalPageId = process.env.META_PAGE_ID;
+    const originalPageToken = process.env.META_PAGE_ACCESS_TOKEN;
+    const originalFetchForTest = globalThis.fetch;
+    process.env.META_PAGE_ID = "123456";
+    process.env.META_PAGE_ACCESS_TOKEN = "test-page-token";
+    globalThis.fetch = (async () => Response.json({ error: { code: 200 } }, { status: 400 })) as typeof fetch;
+    try {
+      const { publishMetaPageMedia } = await import("../lib/integrations");
+      await assert.rejects(
+        publishMetaPageMedia("Une vidéo", {
+          name: "video.mp4", type: "video/mp4", bytes: new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]),
+        }),
+        (error: unknown) => error instanceof Error
+          && /n’a pas pu publier cette publication/u.test(error.message)
+          && !/modifier cette publication/u.test(error.message),
+      );
+    } finally {
+      globalThis.fetch = originalFetchForTest;
+      if (originalPageId === undefined) delete process.env.META_PAGE_ID;
+      else process.env.META_PAGE_ID = originalPageId;
+      if (originalPageToken === undefined) delete process.env.META_PAGE_ACCESS_TOKEN;
+      else process.env.META_PAGE_ACCESS_TOKEN = originalPageToken;
+    }
+  });
+
   it("programme une vidéo MP4 avec les paramètres de publication différée de Meta", async () => {
     const originalPageId = process.env.META_PAGE_ID;
     const originalPageToken = process.env.META_PAGE_ACCESS_TOKEN;
@@ -1338,6 +1401,45 @@ describe("modification des photos d’un album Meta", () => {
 });
 
 describe("lecture des vidéos Meta", () => {
+  it("retrouve l’identifiant d’une ancienne vidéo dans les détails de sa publication", async () => {
+    const originalPageId = process.env.META_PAGE_ID;
+    const originalPageToken = process.env.META_PAGE_ACCESS_TOKEN;
+    const originalFetchForTest = globalThis.fetch;
+    const requests: string[] = [];
+    process.env.META_PAGE_ID = "123456";
+    process.env.META_PAGE_ACCESS_TOKEN = "test-page-token";
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes("/posts?")) {
+        return Response.json({ data: [{
+          id: "123456_post",
+          message: "Vidéo ancienne",
+          created_time: "2026-08-16T10:00:00+0000",
+          attachments: { data: [{ media_type: "video", type: "video_inline" }] },
+          comments: { data: [], summary: { total_count: 0 } },
+          reactions: { summary: { total_count: 0 } },
+          shares: { count: 0 },
+        }] });
+      }
+      return Response.json({ attachments: { data: [{ media_type: "video", target: { id: "987654" } }] } });
+    }) as typeof fetch;
+    try {
+      const { listMetaPageComments } = await import("../lib/integrations");
+      const result = await listMetaPageComments(undefined, true);
+      assert.equal(result.posts[0].video_id, "987654");
+      assert.equal(result.posts[0].video_error, "");
+      assert.equal(requests.length, 2);
+      assert.ok(requests[1].includes("attachments"));
+    } finally {
+      globalThis.fetch = originalFetchForTest;
+      if (originalPageId === undefined) delete process.env.META_PAGE_ID;
+      else process.env.META_PAGE_ID = originalPageId;
+      if (originalPageToken === undefined) delete process.env.META_PAGE_ACCESS_TOKEN;
+      else process.env.META_PAGE_ACCESS_TOKEN = originalPageToken;
+    }
+  });
+
   it("transmet la plage demandée au flux Meta sans exposer la source CDN", async () => {
     const originalPageId = process.env.META_PAGE_ID;
     const originalPageToken = process.env.META_PAGE_ACCESS_TOKEN;
@@ -1662,12 +1764,12 @@ describe("migration Next Cabalou", () => {
 
   it("sauvegarde uniquement des rapports et mesures SEO sourcés", async () => {
     const report = await service.saveMonthlyReport(adminId, {
-      period: "2025-02", metrics: { social_publications: 4, google_average_position: 3.5 },
+      period: "2025-02", metrics: { groups_contacts: 4, google_average_position: 3.5 },
       source_note: "Statistiques mensuelles réelles",
     }) as { metrics: Record<string, number> };
-    assert.equal(report.metrics.social_publications, 4);
+    assert.equal(report.metrics.groups_contacts, 4);
     await assert.rejects(service.saveMonthlyReport(adminId, {
-      period: "2025-02", metrics: { social_publications: 1.5 }, source_note: "Source",
+      period: "2025-02", metrics: { groups_contacts: 1.5 }, source_note: "Source",
     }), /entiers/);
 
     const metric = await service.saveSeoMetric(adminId, {
@@ -1680,6 +1782,68 @@ describe("migration Next Cabalou", () => {
       metric_date: "2025-02-01", query_text: "autre", page_path: "/",
       clicks: 11, impressions: 10, average_position: 4,
     }), /clics ne peuvent pas dépasser/);
+  });
+
+  it("récupère les vues et abonnés Meta avec les métriques Page actuelles", async () => {
+    const envKeys = ["META_PAGE_ID", "META_PAGE_ACCESS_TOKEN"];
+    const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const previousFetch = globalThis.fetch;
+    let requestUrl = "";
+    process.env.META_PAGE_ID = "123456";
+    process.env.META_PAGE_ACCESS_TOKEN = "test-page-token";
+    globalThis.fetch = (async (input) => {
+      requestUrl = String(input);
+      return Response.json({ data: [
+        { name: "page_media_view", values: [{ value: 3 }, { value: 5 }] },
+        { name: "page_follows", values: [{ value: 84 }, { value: 86 }] },
+      ] });
+    }) as typeof fetch;
+    try {
+      const report = await service.monthlyReport("2025-02") as {
+        metrics: Record<string, number>;
+        automatic_metrics: string[];
+      };
+      const query = new URL(requestUrl).searchParams;
+      assert.equal(query.get("metric"), "page_media_view,page_follows");
+      assert.equal(report.metrics.social_views, 8);
+      assert.equal(report.metrics.social_followers, 86);
+      assert.ok(report.automatic_metrics.includes("social_publications"));
+      assert.ok(report.automatic_metrics.includes("social_views"));
+      assert.ok(report.automatic_metrics.includes("social_followers"));
+    } finally {
+      globalThis.fetch = previousFetch;
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("laisse les statistiques Meta modifiables quand la Page refuse les métriques", async () => {
+    const envKeys = ["META_PAGE_ID", "META_PAGE_ACCESS_TOKEN"];
+    const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const previousFetch = globalThis.fetch;
+    process.env.META_PAGE_ID = "123456";
+    process.env.META_PAGE_ACCESS_TOKEN = "test-page-token";
+    globalThis.fetch = (async () => Response.json({ error: { code: 200 } }, { status: 403 })) as typeof fetch;
+    try {
+      const report = await service.monthlyReport("2025-03") as {
+        metrics: Record<string, number | undefined>;
+        automatic_metrics: string[];
+        social_metrics_error: string | null;
+      };
+      assert.equal(report.metrics.social_views, undefined);
+      assert.equal(report.metrics.social_followers, undefined);
+      assert.ok(!report.automatic_metrics.includes("social_views"));
+      assert.ok(!report.automatic_metrics.includes("social_followers"));
+      assert.match(report.social_metrics_error ?? "", /read_insights/u);
+    } finally {
+      globalThis.fetch = previousFetch;
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   it("remplace les données Search Console d’une période sans écraser les saisies manuelles", async () => {
@@ -1764,6 +1928,7 @@ describe("migration Next Cabalou", () => {
         metric_date: "2025-04-01", query_text: "hotel cabalou", page_url: "https://cabalou.net/",
         country: "gab", device: "MOBILE", clicks: 4, impressions: 40, ctr: 0.1, average_position: 5.5,
       });
+
       assert.equal(results.dailyMetrics[0]?.query_text, "");
       assert.equal(results.dailyMetrics[0]?.clicks, 8);
       assert.equal(requests.length, 2);
@@ -1772,6 +1937,69 @@ describe("migration Next Cabalou", () => {
       assert.throws(
         () => integrations.validateGoogleSearchConsoleDateRange("2025-01-01", "2025-04-01"),
         /90 jours maximum/u,
+      );
+    } finally {
+      globalThis.fetch = previousFetch;
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("vérifie l’accès réel à Search Analytics lors du test d’intégration Google", async () => {
+    const envKeys = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_SEARCH_CONSOLE_SITE_URL"];
+    const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const previousFetch = globalThis.fetch;
+    const requests: string[] = [];
+    Object.assign(process.env, {
+      GOOGLE_CLIENT_ID: "test-google-client",
+      GOOGLE_CLIENT_SECRET: "test-google-secret",
+      GOOGLE_REFRESH_TOKEN: "test-google-refresh",
+      GOOGLE_SEARCH_CONSOLE_SITE_URL: "sc-domain:cabalou.net",
+    });
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      requests.push(url);
+      if (url === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "test-google-access" });
+      if (url === "https://www.googleapis.com/webmasters/v3/sites") {
+        return Response.json({ siteEntry: [{ siteUrl: "sc-domain:cabalou.net" }] });
+      }
+      return Response.json({ rows: [] });
+    }) as typeof fetch;
+    try {
+      const { testIntegration } = await import("../lib/integrations");
+      const result = await testIntegration("google_search_console");
+      assert.match(result.message, /Search Analytics accessibles/u);
+      assert.ok(requests.some((url) => url.endsWith("/sites")));
+      assert.ok(requests.some((url) => url.includes("/searchAnalytics/query")));
+    } finally {
+      globalThis.fetch = previousFetch;
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("explique un refus de droits de Search Console pendant la synchronisation", async () => {
+    const envKeys = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_SEARCH_CONSOLE_SITE_URL"];
+    const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const previousFetch = globalThis.fetch;
+    for (const [key, value] of Object.entries({
+      GOOGLE_CLIENT_ID: "test-google-client",
+      GOOGLE_CLIENT_SECRET: "test-google-secret",
+      GOOGLE_REFRESH_TOKEN: "test-google-refresh",
+      GOOGLE_SEARCH_CONSOLE_SITE_URL: "sc-domain:cabalou.net",
+    })) process.env[key] = value;
+    globalThis.fetch = (async (input) => String(input) === "https://oauth2.googleapis.com/token"
+      ? Response.json({ access_token: "test-google-access" })
+      : Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 })) as typeof fetch;
+    try {
+      const integrations = await import("../lib/integrations");
+      await assert.rejects(
+        integrations.fetchGoogleSearchConsoleMetrics("2025-04-01", "2025-04-02"),
+        /Vérifiez que l’API est activée.*webmasters\.readonly/u,
       );
     } finally {
       globalThis.fetch = previousFetch;

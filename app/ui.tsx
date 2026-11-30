@@ -5,6 +5,7 @@ import { classifyCommentSentiment, type CommentSentiment } from "../lib/comment-
 import { MetaPostComposer } from "./meta-post-composer";
 import { DotSpinner } from "./dot-spinner";
 import { SiteAssistant, type SiteAssistantDraft } from "./site-assistant";
+import { formatDecimal, formatPercent } from "../lib/format";
 import {
   IconDashboard,
   IconContent,
@@ -344,7 +345,12 @@ export function CabalouApp() {
 
   useEffect(() => { if (user) void refresh(); }, [user, view, refresh]);
 
-  const mutate = useCallback(async (operation: () => Promise<unknown>, success: string, target = view) => {
+  const mutate = useCallback(async (
+    operation: () => Promise<unknown>,
+    success: string,
+    target = view,
+    onError?: (message: string) => void,
+  ) => {
     setBusy(true);
     setError("");
     setNotice("");
@@ -354,7 +360,9 @@ export function CabalouApp() {
       await refresh(target);
       return true;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "L’opération a échoué.");
+      const message = reason instanceof Error ? reason.message : "L’opération a échoué.";
+      if (onError) onError(message);
+      else setError(message);
       return false;
     } finally { setBusy(false); }
   }, [refresh, view]);
@@ -1278,7 +1286,11 @@ function MetaPostCard({
         playsInline
         onError={() => void handleVideoError()}
       />}
-    {isVideo && !videoId && <p className="meta-image-error" role="status">Meta n’a pas fourni l’identifiant du flux vidéo; ouvrez la publication sur Facebook.</p>}
+    {isVideo && !videoId && <p className="meta-image-error" role="status">
+      {typeof post.video_error === "string" && post.video_error
+        ? `Impossible de charger le flux vidéo : ${post.video_error}`
+        : "Meta n’a pas fourni l’identifiant du flux vidéo; ouvrez la publication sur Facebook."}
+    </p>}
     {isVideo && videoUnavailable && <p className="meta-image-error" role="status">{videoError}</p>}
     {!isVideo && picture.startsWith("https://") && !imageUnavailable
       && <img
@@ -1777,7 +1789,7 @@ function Dashboard({ data, setView }: { data: Record<string, unknown>; setView: 
         </div>
         <strong className="mkt-kpi-val">{display(seo.impressions)}</strong>
         <small className="mkt-kpi-caption">
-          CTR : {typeof seo.ctr === "number" ? `${(seo.ctr * 100).toFixed(1)} %` : "—"}
+          CTR : {typeof seo.ctr === "number" ? formatPercent(seo.ctr) : "—"}
         </small>
       </article>
     </div>
@@ -1809,12 +1821,12 @@ function Dashboard({ data, setView }: { data: Record<string, unknown>; setView: 
           </div>
         </div>
         <div className="seo-position mkt-seo-pos">
-          <strong>{display(seo.average_position)}</strong>
+          <strong>{typeof seo.average_position === "number" ? formatDecimal(seo.average_position) : "—"}</strong>
           <span>rang moyen sur les requêtes</span>
         </div>
         <div className="summary-foot">
           <span>Taux de clic (CTR)</span>
-          <strong>{typeof seo.ctr === "number" ? `${(seo.ctr * 100).toFixed(1)} %` : "—"}</strong>
+          <strong>{typeof seo.ctr === "number" ? formatPercent(seo.ctr) : "—"}</strong>
         </div>
         <div className="summary-foot">
           <span>Requêtes suivies</span>
@@ -1898,7 +1910,7 @@ function Status({ value }: { value: unknown }) {
 
 function ContentView({ data, user, request, mutate, busy, canEdit, canReview, canTestIntegrations, onOpenIntegrations, assistantCreateRequest }: {
   data: Record<string, unknown>; user: User; request: (url: string, method?: string, payload?: Payload, file?: File) => Promise<Payload | null>;
-  mutate: (operation: () => Promise<unknown>, success: string, target?: View) => Promise<boolean>;
+  mutate: (operation: () => Promise<unknown>, success: string, target?: View, onError?: (message: string) => void) => Promise<boolean>;
   busy: boolean; canEdit: boolean; canReview: boolean; canTestIntegrations: boolean; onOpenIntegrations: () => void;
   assistantCreateRequest: { id: number; draft: SiteAssistantDraft | null } | null;
 }) {
@@ -1918,6 +1930,10 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
   const [pendingPhoto, setPendingPhoto] = useState<{ postId: number; file: File; url: string } | null>(null);
   const [pendingCreatePhoto, setPendingCreatePhoto] = useState<{ file: File; url: string } | null>(null);
   const [publishPreview, setPublishPreview] = useState<Row | null>(null);
+  const [scheduledPost, setScheduledPost] = useState<Row | null>(null);
+  const [scheduledDate, setScheduledDate] = useState("");
+  const [scheduledTime, setScheduledTime] = useState("");
+  const [scheduleError, setScheduleError] = useState("");
   const [submissionErrorId, setSubmissionErrorId] = useState<number | null>(null);
   const [photoError, setPhotoError] = useState("");
   const [filter, setFilter] = useState("all");
@@ -2020,6 +2036,35 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
     if (!pendingPhoto) return;
     const saved = await mutate(() => request(`/api/posts/${pendingPhoto.postId}/image`, "PUT", undefined, pendingPhoto.file), "Photo enregistrée.");
     if (saved) setPendingPhoto(null);
+  }
+  function openSchedule(post: Row) {
+    const suggested = new Date(Date.now() + 60 * 60_000);
+    const date = String(post.scheduled_date ?? "");
+    const time = String(post.scheduled_time ?? "");
+    setScheduledDate(/^\d{4}-\d{2}-\d{2}$/u.test(date) ? date : localScheduleDate(suggested));
+    setScheduledTime(/^([01]\d|2[0-3]):[0-5]\d$/u.test(time) ? time : localScheduleTime(suggested));
+    setScheduleError("");
+    setScheduledPost(post);
+  }
+  async function submitSchedule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!scheduledPost) return;
+    const date = parseScheduleDateTime(scheduledDate, scheduledTime);
+    if (!date) {
+      setScheduleError("Choisissez une date et une heure valides.");
+      return;
+    }
+    const minimumTime = Math.ceil((Date.now() + 10 * 60_000) / 60_000) * 60_000;
+    const maximumTime = Math.floor((Date.now() + 30 * 24 * 60 * 60_000) / 60_000) * 60_000;
+    if (date.getTime() < minimumTime || date.getTime() > maximumTime) {
+      setScheduleError("Choisissez un horaire compris entre 10 minutes et 30 jours à partir de maintenant.");
+      return;
+    }
+    const saved = await mutate(
+      () => request(`/api/posts/${scheduledPost.id}/publish-meta`, "POST", { scheduled_publish_time: date.toISOString() }),
+      "Contenu programmé sur Facebook.",
+    );
+    if (saved) setScheduledPost(null);
   }
 
   const pendingCount = posts.filter((p) => p.status === "pending").length;
@@ -2222,7 +2267,20 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
                       }
                       setSubmissionErrorId(null);
                       setPhotoError("");
-                      void mutate(() => request(`/api/posts/${post.id}/submit`, "POST", {}), "Contenu soumis à validation.");
+                      void mutate(
+                        () => request(`/api/posts/${post.id}/submit`, "POST", {}),
+                        "Contenu soumis à validation.",
+                        "content",
+                        (message) => {
+                          setSubmissionErrorId(Number(post.id));
+                          setPhotoError(message);
+                        },
+                      ).then((succeeded) => {
+                        if (succeeded) {
+                          setSubmissionErrorId(null);
+                          setPhotoError("");
+                        }
+                      });
                     }}>Soumettre à validation</button>
                   </>}
                   {canReview && post.status === "pending" && <>
@@ -2245,10 +2303,7 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
                     <button className="button button-primary small mkt-btn-publish" disabled={busy} onClick={() => setPublishPreview(post)}>
                       Publier sur Facebook
                     </button>
-                    <button className="button button-outline small" disabled={busy} onClick={() => {
-                      const scheduled = window.prompt("Date et heure ISO (ex. 2026-12-01T10:30:00+01:00)");
-                      if (scheduled) void mutate(() => request(`/api/posts/${post.id}/publish-meta`, "POST", { scheduled_publish_time: scheduled }), "Contenu programmé sur Facebook.");
-                    }}>Programmer</button>
+                    <button className="button button-outline small" disabled={busy} onClick={() => openSchedule(post)}>Programmer</button>
                     <button className="button button-outline small" onClick={() => { const url = window.prompt("URL HTTPS de la publication en ligne"); if (url) void mutate(() => request(`/api/posts/${post.id}/published-manual`, "POST", { published_url: url }), "Publication manuelle consignée."); }}>
                       Marquer comme publié
                     </button>
@@ -2319,6 +2374,29 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
         </section>
       </div>
     )}
+    {scheduledPost && (
+      <div className="photo-preview-overlay" role="dialog" aria-modal="true" aria-label="Programmer la publication sur Facebook">
+        <form className="panel photo-preview meta-schedule-confirm" onSubmit={(event) => void submitSchedule(event)}>
+          <div className="panel-heading">
+            <div>
+              <h2>Programmer sur Facebook</h2>
+              <p className="muted">{display(scheduledPost.title)}</p>
+            </div>
+            <button type="button" className="text-button" onClick={() => setScheduledPost(null)}>Annuler ×</button>
+          </div>
+          <div className="form-grid">
+            <label>Date de publication<input type="date" required value={scheduledDate} onChange={(event) => { setScheduledDate(event.target.value); setScheduleError(""); }} /></label>
+            <label>Heure de publication<input type="time" required value={scheduledTime} onChange={(event) => { setScheduledTime(event.target.value); setScheduleError(""); }} /></label>
+          </div>
+          <p className="muted">L’heure est celle de votre appareil. La programmation doit être comprise entre 10 minutes et 30 jours à partir de maintenant.</p>
+          {scheduleError && <p className="form-error" role="alert">{scheduleError}</p>}
+          <div className="form-actions">
+            <button className="button button-primary" disabled={busy || !scheduledDate || !scheduledTime}>{busy ? "Programmation…" : "Confirmer la programmation"}</button>
+            <button type="button" className="button button-outline" onClick={() => setScheduledPost(null)}>Annuler</button>
+          </div>
+        </form>
+      </div>
+    )}
     {photoError && submissionErrorId === null && <p className="form-error" role="alert">{photoError}</p>}
     {pendingPhoto && (
       <div className="photo-preview-overlay" role="dialog" aria-modal="true" aria-label="Aperçu de la photo">
@@ -2339,6 +2417,32 @@ function ContentView({ data, user, request, mutate, busy, canEdit, canReview, ca
       </div>
     )}
   </>;
+}
+
+function localScheduleDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function localScheduleTime(date: Date): string {
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function parseScheduleDateTime(dateValue: string, timeValue: string): Date | null {
+  const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(dateValue);
+  const timeParts = /^([01]\d|2[0-3]):([0-5]\d)$/u.exec(timeValue);
+  if (!dateParts || !timeParts) return null;
+  const year = Number(dateParts[1]);
+  const month = Number(dateParts[2]);
+  const day = Number(dateParts[3]);
+  const hour = Number(timeParts[1]);
+  const minute = Number(timeParts[2]);
+  const date = new Date(year, month - 1, day, hour, minute);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day
+    || date.getHours() !== hour || date.getMinutes() !== minute) return null;
+  return date;
 }
 
 function CalendarView({ data, setView }: { data: Record<string, unknown>; setView: (view: View) => void }) {
@@ -2522,7 +2626,7 @@ function SeoTargets({ rows, request, mutate, busy, canEdit }: { rows: Row[]; req
     }
   }
   return <section className="panel mkt-panel">{canEdit && <form className="form-grid" onSubmit={(event) => void add(event)}><label>Requête à suivre<input required value={query} onChange={(event) => setQuery(event.target.value)} /></label><label>Page interne<input value={page} onChange={(event) => setPage(event.target.value)} placeholder="/logements" /></label><button className="button button-primary" disabled={busy}>Ajouter</button></form>}
-    {rows.map((row) => <div className="upcoming-item mkt-upcoming-item" key={String(row.id)}><div><strong>{display(row.query_text)}</strong><small>{display(row.target_page)} · position {display(row.average_position)} · {display(row.clicks)} clics</small></div>
+    {rows.map((row) => <div className="upcoming-item mkt-upcoming-item" key={String(row.id)}><div><strong>{display(row.query_text)}</strong><small>{display(row.target_page)} · position {typeof row.average_position === "number" ? formatDecimal(row.average_position) : "—"} · {display(row.clicks)} clics</small></div>
       {canEdit && <button className="text-button" onClick={() => { const position = Number(window.prompt("Position moyenne (1–1000)")); const clicks = Number(window.prompt("Clics")); const impressions = Number(window.prompt("Impressions")); if (position && clicks >= 0 && impressions >= 0) void mutate(() => request(`/api/workflows/seo-targets/${row.id}`, "POST", { period: monthNow(), average_position: position, clicks, impressions }), "Mesure SEO enregistrée."); }}>Saisir une mesure</button>}</div>)}
   </section>;
 }
@@ -2683,12 +2787,12 @@ function SeoView({ data, request, mutate, busy, canEdit, canSync }: { data: Reco
       </article>
       <article className="kpi-card mkt-kpi-card">
         <div className="kpi-top"><span>CTR</span><span className="mkt-kpi-badge neutral">Clics / impressions</span></div>
-        <strong className="mkt-kpi-val">{typeof summary.ctr === "number" ? `${(summary.ctr * 100).toFixed(1)} %` : "—"}</strong>
+        <strong className="mkt-kpi-val">{typeof summary.ctr === "number" ? formatPercent(summary.ctr) : "—"}</strong>
         <small className="mkt-kpi-caption">Ratio clics / impressions</small>
       </article>
       <article className="kpi-card mkt-kpi-card">
         <div className="kpi-top"><span>Position moyenne</span><span className="mkt-kpi-badge green">Google</span></div>
-        <strong className="mkt-kpi-val">{typeof summary.average_position === "number" ? summary.average_position.toFixed(1) : "—"}</strong>
+        <strong className="mkt-kpi-val">{typeof summary.average_position === "number" ? formatDecimal(summary.average_position) : "—"}</strong>
         <small className="mkt-kpi-caption">Moyenne pondérée par impressions</small>
       </article>
     </div>
@@ -2705,8 +2809,8 @@ function SeoView({ data, request, mutate, busy, canEdit, canSync }: { data: Reco
           <th>{selectedTab.label}</th><th>Clics</th><th>Impressions</th><th>CTR</th><th>Position moyenne</th>
         </tr></thead><tbody>{visibleRows.map((row, index) => <tr key={`${String(row.label)}-${index}`}>
           <td>{display(row.label)}</td><td>{display(row.clicks)}</td><td>{display(row.impressions)}</td>
-          <td>{typeof row.ctr === "number" ? `${(row.ctr * 100).toFixed(1)} %` : "—"}</td>
-          <td>{typeof row.average_position === "number" ? row.average_position.toFixed(1) : "—"}</td>
+          <td>{typeof row.ctr === "number" ? formatPercent(row.ctr) : "—"}</td>
+          <td>{typeof row.average_position === "number" ? formatDecimal(row.average_position) : "—"}</td>
         </tr>)}</tbody></table></div>
       </>}
     </section>
@@ -2718,7 +2822,7 @@ function SeoView({ data, request, mutate, busy, canEdit, canSync }: { data: Reco
     </form></section>}
 
     <section className="panel mkt-panel"><div className="panel-heading"><div><h2>Mesures manuelles</h2><p className="muted">Saisie historique hors Google Search Console</p></div></div>
-      {!metrics.length ? <Empty>Aucune mesure manuelle pour cette période.</Empty> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Requête</th><th>Page</th><th>Clics</th><th>Impressions</th><th>Position</th></tr></thead><tbody>{metrics.map((row, index) => <tr key={String(row.id ?? index)}>{["metric_date", "query_text", "page_path", "clicks", "impressions", "average_position"].map((key) => <td key={key}>{display(row[key])}</td>)}</tr>)}</tbody></table></div>}
+      {!metrics.length ? <Empty>Aucune mesure manuelle pour cette période.</Empty> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Requête</th><th>Page</th><th>Clics</th><th>Impressions</th><th>Position</th></tr></thead><tbody>{metrics.map((row, index) => <tr key={String(row.id ?? index)}>{["metric_date", "query_text", "page_path", "clicks", "impressions", "average_position"].map((key) => <td key={key}>{key === "average_position" && typeof row[key] === "number" ? formatDecimal(row[key] as number) : display(row[key])}</td>)}</tr>)}</tbody></table></div>}
     </section>
   </>;
 }
@@ -2729,6 +2833,10 @@ function ReportsView({ data, request, mutate, busy, canEdit, onMonthChange }: { 
   const [definitions, setDefinitions] = useState<Row[]>([]);
   const [values, setValues] = useState<Record<string, string>>({});
   const [source, setSource] = useState(String(initial?.source_note ?? ""));
+  const [loadError, setLoadError] = useState("");
+  const [socialMetricsError, setSocialMetricsError] = useState(
+    typeof initial?.social_metrics_error === "string" ? initial.social_metrics_error : "",
+  );
   const [automaticMetrics, setAutomaticMetrics] = useState<string[]>(
     Array.isArray(initial?.automatic_metrics) ? initial.automatic_metrics as string[] : [],
   );
@@ -2737,18 +2845,23 @@ function ReportsView({ data, request, mutate, busy, canEdit, onMonthChange }: { 
     setMonth(String(initial.period));
     setSource(String(initial.source_note ?? ""));
     setValues(Object.fromEntries(Object.entries((initial.metrics ?? {}) as Record<string, unknown>).map(([key, value]) => [key, String(value)])));
+    setSocialMetricsError(typeof initial.social_metrics_error === "string" ? initial.social_metrics_error : "");
     setAutomaticMetrics(Array.isArray(initial.automatic_metrics) ? initial.automatic_metrics as string[] : []);
   }, [initial]);
   useEffect(() => {
     let active = true;
+    setLoadError("");
     request(`/api/reports?month=${month}`).then((result) => {
       if (!active || !result) return;
       setDefinitions(result.definitions as Row[]);
       const report = result.report as Row;
       setValues(Object.fromEntries(Object.entries((report.metrics ?? {}) as Record<string, unknown>).map(([key, value]) => [key, String(value)])));
       setSource(String(report.source_note ?? ""));
+      setSocialMetricsError(typeof report.social_metrics_error === "string" ? report.social_metrics_error : "");
       setAutomaticMetrics(Array.isArray(report.automatic_metrics) ? report.automatic_metrics as string[] : []);
-    }).catch(() => undefined);
+    }).catch((reason) => {
+      if (active) setLoadError(reason instanceof Error ? reason.message : "Impossible de charger le rapport.");
+    });
     return () => { active = false; };
   }, [month, request]);
   async function save(event: FormEvent) {
@@ -2759,6 +2872,8 @@ function ReportsView({ data, request, mutate, busy, canEdit, onMonthChange }: { 
   return <>
     <PageHeading eyebrow="SUIVI GLOBAL" title="Rapports & ROI" description="Bilan mensuel de l'activité marketing et des réservations." />
     <section className="panel mkt-panel"><div className="panel-heading"><div><h2>Rapport de performance</h2></div><label className="inline-label">Mois d'analyse<input type="month" value={month} onChange={(event) => { setMonth(event.target.value); onMonthChange(event.target.value); }} /></label></div>
+      {loadError && <p className="form-error" role="alert">{loadError}</p>}
+      {socialMetricsError && <p className="form-error" role="alert">{socialMetricsError} Les champs concernés restent modifiables manuellement.</p>}
       {canEdit ? <form onSubmit={(event) => void save(event)}><div className="report-grid mkt-report-grid">{definitions.map((group) => <section key={String(group.id)} className="report-group mkt-report-group"><h3>{display(group.label)}</h3>{Array.isArray(group.metrics) && (group.metrics as Row[]).map((metric) => {
         const automatic = automaticMetrics.includes(String(metric.key));
         return <label key={String(metric.key)}>{display(metric.label)}{automatic && <small className="muted">Donnée connectée automatique</small>}<input type="number" min="0" step={metric.kind === "count" ? "1" : "0.1"} readOnly={automatic} value={values[String(metric.key)] ?? ""} onChange={(event) => setValues({ ...values, [String(metric.key)]: event.target.value })} /></label>;

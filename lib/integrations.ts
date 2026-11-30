@@ -52,7 +52,7 @@ const INTEGRATIONS: Integration[] = [
     required_environment: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_SEARCH_CONSOLE_SITE_URL"],
     setup_url: "https://console.cloud.google.com/apis/credentials",
     scopes: "https://www.googleapis.com/auth/webmasters.readonly",
-    purpose: "Interroge la liste des sites autorisés; aucune donnée de recherche n’est importée.",
+    purpose: "Vérifie l’accès à la propriété et à Search Analytics; aucune donnée de recherche n’est importée.",
   },
   {
     id: "meta_page", name: "Meta — Page Facebook", description: "Relie la Page Facebook de Cabalou pour gérer les publications et les commentaires.",
@@ -101,7 +101,7 @@ function configured(id: string) {
   return integration;
 }
 
-type MetaRequestContext = "page-read" | "comment-read" | "comment-write" | "page-write" | "media-write" | "reaction-read" | "insights";
+type MetaRequestContext = "page-read" | "comment-read" | "comment-write" | "post-publish" | "post-edit" | "post-delete" | "media-write" | "reaction-read" | "insights";
 
 function metaFailureMessage(code: number | undefined, url: string, method?: string, context?: MetaRequestContext): string {
   if (code === 190) return "La connexion Facebook n’est plus valide. Contactez un administrateur pour la rétablir.";
@@ -120,8 +120,17 @@ function metaFailureMessage(code: number | undefined, url: string, method?: stri
   if (context === "media-write" && (code === 10 || code === 200)) {
     return "Meta n’a pas pu téléverser ce média. Vérifiez le format MP4 ou JPEG/PNG, sa taille et les autorisations de la Page.";
   }
-  if ((context === "page-write" || method !== "GET") && (code === 10 || code === 200)) {
+  if (context === "post-publish" && (code === 10 || code === 200)) {
+    return "Facebook n’a pas pu publier cette publication. Vérifiez les autorisations de la Page et réessayez.";
+  }
+  if (context === "post-edit" && (code === 10 || code === 200)) {
     return "Facebook n’a pas pu modifier cette publication. Réessayez ou contactez un administrateur.";
+  }
+  if (context === "post-delete" && (code === 10 || code === 200)) {
+    return "Facebook n’a pas pu supprimer cette publication. Réessayez ou contactez un administrateur.";
+  }
+  if (method !== "GET" && (code === 10 || code === 200)) {
+    return "Facebook n’a pas pu effectuer cette action sur la Page. Réessayez ou contactez un administrateur.";
   }
   if (code === 10 || code === 200) {
     return "Facebook n’a pas pu fournir ces données. Contactez un administrateur.";
@@ -132,7 +141,7 @@ function metaFailureMessage(code: number | undefined, url: string, method?: stri
 async function requestJson(
   url: string,
   init?: RequestInit,
-  provider?: "Meta" | "Groq" | "OpenAI" | "DeepSeek",
+  provider?: "Meta" | "Groq" | "OpenAI" | "DeepSeek" | "Google Search Console",
   metaContext?: MetaRequestContext,
   timeoutMs = TIMEOUT_MS,
   maxResponseBytes = 1_000_000,
@@ -161,6 +170,9 @@ async function requestJson(
       const error = (payload as Record<string, unknown>).error;
       const code = Number(object(error).code);
       throw new HttpError(400, metaFailureMessage(Number.isFinite(code) ? code : undefined, url, init?.method, metaContext));
+    }
+    if (provider === "Google Search Console") {
+      throw new HttpError(response.status, googleSearchConsoleFailureMessage(response.status, payload as Record<string, unknown>));
     }
     if (provider === "Groq" && response.status === 429) {
       throw new HttpError(429, "Le service de rédaction est momentanément saturé. Réessayez plus tard.");
@@ -208,12 +220,38 @@ function apiSuccess(payload: Record<string, unknown>, provider: string, url?: st
       const code = Number(object(payload.error).code);
       throw new HttpError(400, metaFailureMessage(Number.isFinite(code) ? code : undefined, url, method, metaContext));
     }
+    if (provider === "Google Search Console") {
+      throw new HttpError(400, googleSearchConsoleFailureMessage(400, payload));
+    }
     throw new HttpError(400, "La connexion au service a échoué. Vérifiez l’intégration ou contactez un administrateur.");
   }
 }
 
 function string(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+function googleSearchConsoleFailureMessage(status: number, payload: Record<string, unknown>): string {
+  const error = payload.error;
+  const code = typeof error === "string"
+    ? error
+    : string(object(error).status) || string(object(error).code);
+  if (code === "invalid_grant") {
+    return "Le jeton Google a expiré ou a été révoqué. Un administrateur doit reconnecter Search Console.";
+  }
+  if (status === 401) {
+    return "Google a refusé le jeton d’accès. Un administrateur doit reconnecter Search Console.";
+  }
+  if (status === 403) {
+    return "Google refuse l’accès aux données Search Console. Vérifiez que l’API est activée, que le compte a accès à la propriété et que le scope webmasters.readonly a été accordé.";
+  }
+  if (status === 429) {
+    return "La limite de requêtes Google Search Console est atteinte. Réessayez plus tard.";
+  }
+  if (status === 400) {
+    return "Google Search Console a rejeté la requête. Vérifiez la propriété configurée et la période sélectionnée.";
+  }
+  return "Google Search Console n’a pas répondu correctement. Réessayez plus tard ou contactez un administrateur.";
 }
 
 function metaImageUrl(value: unknown): string {
@@ -477,7 +515,7 @@ async function googleAccessToken() {
       refresh_token: process.env.GOOGLE_REFRESH_TOKEN!,
       grant_type: "refresh_token",
     }),
-  });
+  }, "Google Search Console");
   if (!token.access_token || typeof token.access_token !== "string") {
     throw new HttpError(400, "La connexion à Google Search Console a échoué. Vérifiez l’intégration ou contactez un administrateur.");
   }
@@ -488,14 +526,26 @@ async function checkGoogle() {
   const accessToken = await googleAccessToken();
   const sites = await requestJson(`${GOOGLE_SEARCH_CONSOLE}/sites`, {
     headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  }, "Google Search Console");
   apiSuccess(sites, "Google Search Console");
   const entries = sites.siteEntry;
   if (!Array.isArray(entries)) throw new HttpError(400, "Google Search Console a retourné une liste de sites invalide.");
-  if (!entries.some((entry) => entry && typeof entry === "object" && (entry as Record<string, unknown>).siteUrl === process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL)) {
+  const siteUrl = process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL!.trim();
+  if (!entries.some((entry) => entry && typeof entry === "object" && (entry as Record<string, unknown>).siteUrl === siteUrl)) {
     throw new HttpError(400, "La propriété Search Console configurée n’est pas accessible à ce compte.");
   }
-  return "Google Search Console est connecté.";
+  const endDate = new Date();
+  endDate.setUTCHours(0, 0, 0, 0);
+  endDate.setUTCDate(endDate.getUTCDate() - 3);
+  const startDate = new Date(endDate);
+  startDate.setUTCDate(startDate.getUTCDate() - 6);
+  await searchConsoleAnalyticsRows(
+    accessToken,
+    startDate.toISOString().slice(0, 10),
+    endDate.toISOString().slice(0, 10),
+    ["date"],
+  );
+  return "Jeton Google valide; propriété et Search Analytics accessibles.";
 }
 
 function googleSearchConsoleRow(value: unknown, dimensions: string[]): SeoSearchConsoleMetric {
@@ -559,7 +609,7 @@ async function searchConsoleAnalyticsRows(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ startDate, endDate, dimensions, searchType: "web", rowLimit, startRow }),
-    }, undefined, undefined, TIMEOUT_MS, GOOGLE_SEARCH_CONSOLE_MAX_RESPONSE_BYTES);
+    }, "Google Search Console", undefined, TIMEOUT_MS, GOOGLE_SEARCH_CONSOLE_MAX_RESPONSE_BYTES);
     apiSuccess(payload, "Google Search Console");
     const rows = payload.rows ?? [];
     if (!Array.isArray(rows)) throw new HttpError(400, "Google Search Console a retourné une liste de résultats invalide.");
@@ -842,6 +892,7 @@ export async function listMetaPageComments(after?: string, refreshOnly = false) 
         : []).map(object)[0] ?? {};
       const mediaType = string(attachment.media_type) || string(attachment.type);
       let videoId = /video/i.test(mediaType) ? string(object(attachment.target).id) : "";
+      let videoError = "";
       if (/video/i.test(mediaType) && !videoId) {
         try {
           const detailUrl = `https://graph.facebook.com/${META_VERSION}/${encodeURIComponent(id)}?${new URLSearchParams({
@@ -863,8 +914,11 @@ export async function listMetaPageComments(after?: string, refreshOnly = false) 
             .filter((item) => /video/i.test(string(item.media_type) || string(item.type)))
             .map((item) => string(object(item.target).id))
             .find(Boolean) ?? "";
-        } catch {
+        } catch (error) {
           videoId = "";
+          videoError = error instanceof Error
+            ? error.message
+            : "Impossible de récupérer l’identifiant du flux vidéo auprès de Meta.";
         }
       }
       const photoAssets = metaPostPhotoAssets(post);
@@ -876,6 +930,7 @@ export async function listMetaPageComments(after?: string, refreshOnly = false) 
         picture: metaPostImageUrls(post)[0] ?? "",
         media_type: mediaType,
         video_id: videoId,
+        video_error: videoError,
         media_items_count: photoAssets.length,
         reactions_count: summaryCount(post.reactions),
         comments_count: summaryCount(post.comments),
@@ -1031,8 +1086,8 @@ export async function publishMetaPagePost(value: unknown, scheduledAt?: unknown)
       "Content-Type": "application/x-www-form-urlencoded",
     },
     body: form,
-  }, "Meta", "page-write");
-  apiSuccess(result, "Meta", url, "POST", "page-write");
+  }, "Meta", "post-publish");
+  apiSuccess(result, "Meta", url, "POST", "post-publish");
   if (!string(result.id)) throw new HttpError(400, "Meta n’a pas confirmé la publication.");
   return scheduledPublishTime === null
     ? { id: string(result.id) }
@@ -1091,8 +1146,8 @@ async function publishMetaPhotoAlbum(
     method: "POST",
     headers: { Authorization: ["Bearer", token].join(" ") },
     body: form,
-  }, "Meta", "media-write", 5 * 60_000);
-  apiSuccess(result, "Meta", url, "POST", "media-write");
+  }, "Meta", "post-publish", 5 * 60_000);
+  apiSuccess(result, "Meta", url, "POST", "post-publish");
   const id = string(result.id);
   if (!id) throw new HttpError(400, "Meta n’a pas confirmé la publication de l’album.");
   return scheduledPublishTime === null
@@ -1192,8 +1247,8 @@ export async function publishMetaPageMedia(
     method: "POST",
     headers: { Authorization: ["Bearer", token].join(" ") },
     body: form,
-  }, "Meta", "page-write", 5 * 60_000);
-  apiSuccess(result, "Meta", url, "POST", "page-write");
+  }, "Meta", "post-publish", 5 * 60_000);
+  apiSuccess(result, "Meta", url, "POST", "post-publish");
   const id = string(result.post_id) || string(result.id);
   if (!id) throw new HttpError(400, "Meta n’a pas confirmé la publication du média.");
   return scheduledPublishTime === null
@@ -1212,8 +1267,8 @@ export async function editMetaPagePost(postId: string, value: unknown) {
       "Content-Type": "application/x-www-form-urlencoded",
     },
     body: new URLSearchParams({ message }),
-  }, "Meta", "page-write");
-  apiSuccess(result, "Meta", url, "POST", "page-write");
+  }, "Meta", "post-edit");
+  apiSuccess(result, "Meta", url, "POST", "post-edit");
   if (result.success !== true) throw new HttpError(400, "Meta n’a pas confirmé la modification.");
   return { id: postId };
 }
@@ -1224,8 +1279,8 @@ export async function deleteMetaPagePost(postId: string) {
   const result = await requestJson(url, {
     method: "DELETE",
     headers: { Authorization: ["Bearer", metaPageToken()].join(" ") },
-  }, "Meta", "page-write");
-  apiSuccess(result, "Meta", url, "DELETE", "page-write");
+  }, "Meta", "post-delete");
+  apiSuccess(result, "Meta", url, "DELETE", "post-delete");
   if (result.success !== true) throw new HttpError(400, "Meta n’a pas confirmé la suppression.");
   return { id: postId };
 }
@@ -1338,7 +1393,7 @@ export async function generateContent(data: Record<string, unknown>) {
     );
     if (facts.length > 20) throw new HttpError(400, "Les faits fournis sont invalides.");
   }
-  const instructions = "Tu es l’assistant de rédaction marketing de Cabalou. Rédige uniquement un brouillon en français pour le canal indiqué. Cabalou vend principalement la réservation d’hébergements vérifiés au Gabon; mets cet usage au centre des idées et ne propose pas d’activités sans lien avec la réservation. Utilise seulement les faits explicitement fournis dans le brief ou les faits vérifiés. Reprends exactement les offres commerciales, remises, modalités de paiement et appels à l’action présents dans le brief; ne les invente pas, ne les résume pas mal. Corrige automatiquement « le diaspora » en « la diaspora ». N’invente jamais prix, disponibilité, remise, équipement, adresse précise, capacité ou caractéristique. Si des informations doivent être vérifiées, termine la légende puis ajoute une liste séparée commençant exactement par «À vérifier:» suivie des éléments à confirmer. Ajoute 3 à 5 hashtags pertinents à la fin de la légende, en cohérence avec le Gabon, Cabalou et la réservation d’hébergements vérifiés. Ne prétends pas avoir vérifié les faits. N’inclus aucune donnée personnelle. Pas de garantie de réservation ni de promesse de résultat. La sortie sera revue par une personne.";
+  const instructions = "Tu es l’assistant de rédaction marketing de Cabalou. Rédige uniquement un brouillon en français pour le canal indiqué. La légende doit être du texte brut, sans Markdown, sans gras/italique, sans listes Markdown et sans liens masqués; écris les URL en clair. Cabalou vend principalement la réservation d’hébergements vérifiés au Gabon; mets cet usage au centre des idées et ne propose pas d’activités sans lien avec la réservation. Utilise seulement les faits explicitement fournis dans le brief ou les faits vérifiés. Reprends exactement les offres commerciales, remises, modalités de paiement et appels à l’action présents dans le brief; ne les invente pas, ne les résume pas mal. Corrige automatiquement « le diaspora » en « la diaspora ». N’invente jamais prix, disponibilité, remise, équipement, adresse précise, capacité ou caractéristique. Si des informations doivent être vérifiées, termine la légende puis ajoute une liste séparée commençant exactement par «À vérifier:» suivie des éléments à confirmer. Ajoute 3 à 5 hashtags pertinents à la fin de la légende, en cohérence avec le Gabon, Cabalou et la réservation d’hébergements vérifiés. Ne prétends pas avoir vérifié les faits. N’inclus aucune donnée personnelle. Pas de garantie de réservation ni de promesse de résultat. La sortie sera revue par une personne.";
   const input = [
     `Canal : ${channel}`, `Objectif : ${objective}`, `Ton : ${tone}`,
     `Public visé : ${audience || "Non précisé."}`,
@@ -1368,7 +1423,7 @@ export async function generateContent(data: Record<string, unknown>) {
       let notes = noteIndex >= 0
         ? lines.slice(noteIndex).join("\n").replace(/^À\s*vérifier\s*:\s*/iu, "").trim()
         : "";
-      const normalizedBody = body
+      const normalizedBody = plainSocialText(body)
         .replace(/\ble\s+diaspora\b/giu, "la diaspora")
         .replace(/\b10\s*pour\s*cent\b/giu, "10 %")
         .trim();
@@ -1379,4 +1434,18 @@ export async function generateContent(data: Record<string, unknown>) {
     }
   }
   throw new HttpError(503, "Aucun fournisseur IA n’a pu générer le brouillon.");
+}
+
+function plainSocialText(value: string): string {
+  return value
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/giu, "$2")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/giu, "$2")
+    .replace(/^\s{0,3}#{1,6}\s+/gmu, "")
+    .replace(/^\s{0,3}>\s?/gmu, "")
+    .replace(/^\s*[-+*]\s+/gmu, "")
+    .replace(/(```+|~~~+)\s*[\w-]*\s*/gu, "")
+    .replace(/`([^`]+)`/gu, "$1")
+    .replace(/(\*\*|__|~~)(?=\S)([\s\S]*?\S)\1/gu, "$2")
+    .replace(/(\*|_)(?=\S)([^*_\n]+?\S)\1/gu, "$2")
+    .trim();
 }

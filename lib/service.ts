@@ -586,11 +586,13 @@ export async function monthlyReport(period: unknown) {
       (prev, row) => !prev || row.updated_at > prev.updated_at ? row : prev, null,
     );
     const manualMetrics = Object.fromEntries(rows.map((row) => [row.metric_key, row.value]));
-    const start = `${period}-01`;
-    const endDate = new Date(`${period}-01T00:00:00Z`);
-    endDate.setUTCMonth(endDate.getUTCMonth() + 1);
-    endDate.setUTCDate(0);
-    const end = endDate.toISOString().slice(0, 10);
+    const monthStart = new Date(`${period}-01T00:00:00.000Z`);
+    const nextMonth = new Date(monthStart);
+    nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+    const startAt = monthStart.toISOString();
+    const endAt = new Date(nextMonth.getTime() - 1).toISOString();
+    const start = startAt.slice(0, 10);
+    const end = endAt.slice(0, 10);
     const seo = await db.prepare(
       `SELECT COALESCE(SUM(clicks), 0) AS clicks,
         CASE WHEN SUM(impressions)>0 THEN SUM(average_position*impressions)/SUM(impressions) ELSE NULL END AS average_position
@@ -600,35 +602,35 @@ export async function monthlyReport(period: unknown) {
     const publications = await db.prepare(
       `SELECT COUNT(*) AS count FROM posts
        WHERE status='published_manual' AND published_at BETWEEN ? AND ?`,
-    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    ).get(startAt, endAt) as { count: number };
     const groupRequests = await db.prepare(
       `SELECT COUNT(*) AS count FROM group_requests
        WHERE created_at BETWEEN ? AND ?`,
-    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    ).get(startAt, endAt) as { count: number };
     const groupResponses = await db.prepare(
       `SELECT COUNT(*) AS count FROM group_requests
        WHERE status='replied' AND updated_at BETWEEN ? AND ?`,
-    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    ).get(startAt, endAt) as { count: number };
     const b2bSent = await db.prepare(
       `SELECT COUNT(*) AS count FROM b2b_prospects
        WHERE status IN ('sent','replied','qualified','closed') AND updated_at BETWEEN ? AND ?`,
-    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    ).get(startAt, endAt) as { count: number };
     const b2bResponses = await db.prepare(
       `SELECT COUNT(*) AS count FROM b2b_prospects
        WHERE status IN ('replied','qualified','closed') AND updated_at BETWEEN ? AND ?`,
-    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    ).get(startAt, endAt) as { count: number };
     const b2bQualified = await db.prepare(
       `SELECT COUNT(*) AS count FROM b2b_prospects
        WHERE status IN ('qualified','closed') AND updated_at BETWEEN ? AND ?`,
-    ).get(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { count: number };
+    ).get(startAt, endAt) as { count: number };
     const reactivationEvents = await db.prepare(
       `SELECT event_type, COUNT(*) AS count FROM reactivation_events
        WHERE created_at BETWEEN ? AND ? GROUP BY event_type`,
-    ).all(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { event_type: string; count: number }[];
+    ).all(startAt, endAt) as { event_type: string; count: number }[];
     const retargetingEvents = await db.prepare(
       `SELECT event_type, COUNT(*) AS count FROM retargeting_events
        WHERE created_at BETWEEN ? AND ? GROUP BY event_type`,
-    ).all(`${period}-01T00:00:00.000Z`, `${period}-31T23:59:59.999Z`) as { event_type: string; count: number }[];
+    ).all(startAt, endAt) as { event_type: string; count: number }[];
     const automaticMetrics: Record<string, number> = {
       google_organic_visits: seo.clicks,
       ...(typeof seo.average_position === "number" ? { google_average_position: seo.average_position } : {}),
@@ -643,7 +645,7 @@ export async function monthlyReport(period: unknown) {
       retargeting_prospects_reached: 0,
       retargeting_bookings: 0,
     };
-    if (publications.count > 0) automaticMetrics.social_publications = publications.count;
+    automaticMetrics.social_publications = publications.count;
     for (const row of reactivationEvents) {
       if (row.event_type === "contacted") automaticMetrics.reactivation_clients_contacted = row.count;
       if (row.event_type === "responded") automaticMetrics.reactivation_responses = row.count;
@@ -653,20 +655,16 @@ export async function monthlyReport(period: unknown) {
       if (row.event_type === "reached") automaticMetrics.retargeting_prospects_reached = row.count;
       if (row.event_type === "booked") automaticMetrics.retargeting_bookings = row.count;
     }
+    let socialMetricsError = "";
     if (process.env.META_PAGE_ID && process.env.META_PAGE_ACCESS_TOKEN) {
-      automaticMetrics.social_views = 0;
-      automaticMetrics.social_followers = 0;
       try {
-        const endDate = new Date(`${period}-01T00:00:00Z`);
-        endDate.setUTCMonth(endDate.getUTCMonth() + 1);
-        endDate.setUTCDate(0);
-        const end = Math.floor(endDate.getTime() / 1000);
-        const start = Math.floor(new Date(`${period}-01T00:00:00Z`).getTime() / 1000);
+        const insightStart = Math.floor(monthStart.getTime() / 1000);
+        const insightEnd = Math.floor((nextMonth.getTime() - 1) / 1000);
         const query = new URLSearchParams({
-          metric: "page_views,page_fans",
+          metric: "page_media_view,page_follows",
           period: "day",
-          since: String(start),
-          until: String(end),
+          since: String(insightStart),
+          until: String(insightEnd),
         });
         const response = await fetch(
           `https://graph.facebook.com/v27.0/${encodeURIComponent(process.env.META_PAGE_ID)}/insights?${query}`,
@@ -675,22 +673,38 @@ export async function monthlyReport(period: unknown) {
             signal: AbortSignal.timeout(12_000),
           },
         );
-        if (response.ok) {
-          const payload = await response.json() as { data?: Array<{ name?: string; values?: Array<{ value?: number }> }> };
-          const metricsData = Array.isArray(payload.data) ? payload.data : [];
-          const views = metricsData.find((metric) => metric.name === "page_views");
-          if (views) {
-            const totalViews = (views.values ?? []).reduce((sum, item) => sum + (typeof item.value === "number" ? item.value : 0), 0);
-            if (totalViews > 0) automaticMetrics.social_views = totalViews;
-          }
-          const fans = metricsData.find((metric) => metric.name === "page_fans");
-          if (fans) {
-            const latest = [...(fans.values ?? [])].reverse().find((item) => typeof item.value === "number");
-            if (latest?.value !== undefined) automaticMetrics.social_followers = latest.value;
-          }
+        if (!response.ok) {
+          throw new Error(response.status === 403
+            ? "Meta a refusé l’accès aux statistiques. Vérifiez la permission read_insights et la tâche ANALYZE sur la Page."
+            : `Meta a refusé la requête de statistiques (HTTP ${response.status}).`);
         }
-      } catch {
-        // Les statistiques Meta indisponibles restent optionnelles dans le rapport.
+        const payload = await response.json() as {
+          data?: Array<{ name?: string; values?: Array<{ value?: unknown }> }>;
+          error?: unknown;
+        };
+        if (payload.error) throw new Error("Meta a refusé la requête de statistiques de la Page.");
+        const metricsData = Array.isArray(payload.data) ? payload.data : [];
+        const views = metricsData.find((metric) => metric.name === "page_media_view");
+        const viewValues = views?.values ?? [];
+        if (viewValues.length && viewValues.every((item) => typeof item.value === "number")) {
+          automaticMetrics.social_views = viewValues.reduce((sum, item) => sum + Number(item.value), 0);
+        }
+        const follows = metricsData.find((metric) => metric.name === "page_follows");
+        const latestFollowers = [...(follows?.values ?? [])].reverse().find((item) => typeof item.value === "number");
+        if (latestFollowers && typeof latestFollowers.value === "number") {
+          automaticMetrics.social_followers = latestFollowers.value;
+        }
+        const missingMetrics = [
+          automaticMetrics.social_views === undefined ? "les vues" : "",
+          automaticMetrics.social_followers === undefined ? "les abonnés" : "",
+        ].filter(Boolean);
+        if (missingMetrics.length) {
+          socialMetricsError = `Meta n’a pas retourné ${missingMetrics.join(" et ")} pour cette période. Vérifiez les permissions de la Page; les champs restent saisissables manuellement.`;
+        }
+      } catch (error) {
+        socialMetricsError = error instanceof Error
+          ? error.message
+          : "Impossible de récupérer les statistiques Meta. Les champs restent saisissables manuellement.";
       }
     }
     const metrics = { ...manualMetrics, ...automaticMetrics };
@@ -700,6 +714,7 @@ export async function monthlyReport(period: unknown) {
       period,
       metrics,
       automatic_metrics: Object.keys(automaticMetrics),
+      social_metrics_error: socialMetricsError || null,
       source_note: sourceParts.join(" · "),
       updated_at: latest?.updated_at ?? null,
     };

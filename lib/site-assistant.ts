@@ -1,6 +1,7 @@
 import { HttpError } from "./security";
 import { aiProviderCascade, aiProviderError, type AiProviderConfig } from "./ai-provider";
 import { dashboard } from "./service";
+import { formatPercent } from "./format";
 const CHAT_VIEWS = ["dashboard", "content", "calendar", "comments", "workflows", "seo", "reports", "users", "audit", "integrations"] as const;
 type ChatView = typeof CHAT_VIEWS[number];
 type ChatRole = "user" | "assistant";
@@ -341,9 +342,10 @@ export async function chatWithSiteAssistant(data: Record<string, unknown>, role:
     `Date du jour au Gabon (Africa/Libreville) : ${today}.`,
     `Écran actuellement ouvert : ${viewLabels[currentView]}.`,
     "Cabalou est une marque gabonaise. Cabalou Marketing OS sert à gérer les brouillons et validations de contenu Facebook, le calendrier éditorial, la veille Meta, les parcours métier, le suivi SEO, les rapports et les intégrations.",
+    "Le Gabon se trouve en Afrique centrale, dans le bassin du Congo, et non en Amazonie. Ne confonds jamais ces régions; si un fait géographique précis n’est pas sûr, dis-le plutôt que de l’inventer.",
     "Activité principale à promouvoir : la réservation d’hébergements vérifiés sur Cabalou. Les idées de contenu doivent conduire vers la réservation, les logements vérifiés et les séjours au Gabon; ne les remplacer pas par des recettes, excursions ou concepts étrangers à Cabalou.",
     "Pour les idées marketing, tiens compte du Gabon et de l’Afrique centrale : ne propose pas d’hiver ni de saisons nordiques. N’invente jamais de caractéristiques, prix, disponibilités ou services des hébergements Cabalou.",
-    `Résumé SEO disponible${seo.latest_date ? ` (dernière date : ${seo.latest_date})` : ""} : ${seo.clicks ?? "clics non disponibles"} clic(s), ${seo.impressions ?? "impressions non disponibles"} impression(s), CTR ${typeof seo.ctr === "number" ? `${(seo.ctr * 100).toFixed(1)} %` : "non disponible"}.`,
+    `Résumé SEO disponible${seo.latest_date ? ` (dernière date : ${seo.latest_date})` : ""} : ${seo.clicks ?? "clics non disponibles"} clic(s), ${seo.impressions ?? "impressions non disponibles"} impression(s), CTR ${typeof seo.ctr === "number" ? formatPercent(seo.ctr) : "non disponible"}.`,
   ].join("\n");
   const instructions = [
     "Tu es l’assistant conversationnel de Cabalou. L’utilisateur peut te poser toute sorte de questions générales ou sur l’application.",
